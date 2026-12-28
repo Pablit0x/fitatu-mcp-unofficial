@@ -10,6 +10,10 @@ import { AUTHORIZATION_CONFIRM_PATH, SingleUserOAuthProvider } from "./mcpAuth/S
 
 const MCP_PATH = "/mcp";
 const HEALTH_PATH = "/health";
+// Clients rarely send DELETE, and every session holds its own McpServer (about 3 MB), so unused sessions must be closed.
+const DEFAULT_SESSION_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+const DEFAULT_MAX_SESSIONS = 20;
+const MAX_SESSION_SWEEP_INTERVAL_MS = 60 * 1000;
 
 const authorizationConfirmationSchema = z.object({
 	request: z.string().min(1),
@@ -25,6 +29,9 @@ interface McpHttpLogger {
 interface ActiveSession {
 	readonly server: McpServer;
 	readonly transport: StreamableHTTPServerTransport;
+	lastUsedAt: number;
+	/** POST requests still being answered. Standalone GET streams do not count, because clients may abandon them. */
+	pendingRequests: number;
 }
 
 export interface McpHttpOAuthOptions {
@@ -38,6 +45,10 @@ export interface McpHttpServerOptions {
 	readonly logger?: McpHttpLogger;
 	/** When set, every `/mcp` request must carry an access token issued by this provider. */
 	readonly oauth?: McpHttpOAuthOptions;
+	/** Time without requests after which a session is closed. Defaults to 30 minutes. */
+	readonly sessionIdleTimeoutMs?: number;
+	/** Number of sessions above which the least recently used ones are closed. Defaults to 20. */
+	readonly maxSessions?: number;
 }
 
 const silentLogger: McpHttpLogger = {
@@ -52,10 +63,21 @@ export class McpHttpServer {
 	private readonly createServer: () => McpServer;
 	private readonly logger: McpHttpLogger;
 	private readonly sessions = new Map<string, ActiveSession>();
+	private readonly sessionIdleTimeoutMs: number;
+	private readonly maxSessions: number;
+	private readonly sessionSweepTimer: NodeJS.Timeout;
 
 	public constructor(options: McpHttpServerOptions) {
 		this.createServer = options.createServer;
 		this.logger = options.logger ?? silentLogger;
+		this.sessionIdleTimeoutMs = options.sessionIdleTimeoutMs ?? DEFAULT_SESSION_IDLE_TIMEOUT_MS;
+		this.maxSessions = options.maxSessions ?? DEFAULT_MAX_SESSIONS;
+		this.sessionSweepTimer = setInterval(
+			() => this.closeIdleSessions(),
+			Math.min(this.sessionIdleTimeoutMs, MAX_SESSION_SWEEP_INTERVAL_MS),
+		);
+		// The sweep alone must not keep the process running.
+		this.sessionSweepTimer.unref();
 		this.app.use(express.json());
 		// Liveness probe for hosting platforms; it stays public and reveals no account or session data.
 		this.app.get(HEALTH_PATH, (_request, response) => {
@@ -74,6 +96,7 @@ export class McpHttpServer {
 	}
 
 	public async closeSessions(): Promise<void> {
+		clearInterval(this.sessionSweepTimer);
 		const sessions = [...this.sessions.values()];
 		await Promise.allSettled(sessions.map(({ server }) => server.close()));
 		this.sessions.clear();
@@ -147,10 +170,12 @@ export class McpHttpServer {
 			onsessioninitialized: (sessionId) => {
 				this.sessions.set(sessionId, activeSession);
 				this.logger.info({ sessionId }, "MCP session initialized");
+				this.closeExcessSessions();
 			},
 		});
 		const server = this.createServer();
-		activeSession = { server, transport };
+		activeSession = { server, transport, lastUsedAt: Date.now(), pendingRequests: 0 };
+		trackRequest(activeSession, request, response);
 
 		transport.onclose = () => {
 			const sessionId = transport.sessionId;
@@ -183,11 +208,48 @@ export class McpHttpServer {
 			return;
 		}
 
+		trackRequest(session, request, response);
 		try {
 			await session.transport.handleRequest(request, response, request.body);
 		} catch (error) {
 			this.handleFailure(response, error);
 		}
+	}
+
+	private closeIdleSessions(): void {
+		const idleSince = Date.now() - this.sessionIdleTimeoutMs;
+		for (const [sessionId, session] of this.sessions) {
+			if (session.pendingRequests === 0 && session.lastUsedAt <= idleSince) {
+				this.evictSession(sessionId, session, "idle");
+			}
+		}
+	}
+
+	private closeExcessSessions(): void {
+		const excessCount = this.sessions.size - this.maxSessions;
+		if (excessCount <= 0) {
+			return;
+		}
+		// Sessions that are still answering a request stay open, even if the limit is exceeded for a moment.
+		const leastRecentlyUsed = [...this.sessions]
+			.filter(([, session]) => session.pendingRequests === 0)
+			.sort(([, first], [, second]) => first.lastUsedAt - second.lastUsedAt)
+			.slice(0, excessCount);
+		for (const [sessionId, session] of leastRecentlyUsed) {
+			this.evictSession(sessionId, session, "session limit");
+		}
+	}
+
+	/** Later requests with this session id get 404, which tells the client to initialize a new session. */
+	private evictSession(sessionId: string, session: ActiveSession, reason: string): void {
+		this.sessions.delete(sessionId);
+		this.logger.info({ sessionId, reason, sessionCount: this.sessions.size }, "MCP session evicted");
+		void session.server.close().catch((error: unknown) => {
+			this.logger.error(
+				{ sessionId, errorName: error instanceof Error ? error.name : "UnknownError" },
+				"Closing an evicted MCP session failed",
+			);
+		});
 	}
 
 	private handleFailure(response: Response, error: unknown): void {
@@ -199,6 +261,18 @@ export class McpHttpServer {
 			writeJsonRpcError(response, 500, -32603, "Internal server error");
 		}
 	}
+}
+
+function trackRequest(session: ActiveSession, request: Request, response: Response): void {
+	session.lastUsedAt = Date.now();
+	if (request.method !== "POST") {
+		return;
+	}
+	session.pendingRequests += 1;
+	response.once("close", () => {
+		session.pendingRequests -= 1;
+		session.lastUsedAt = Date.now();
+	});
 }
 
 function getSessionId(request: Request): string | undefined {

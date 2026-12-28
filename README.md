@@ -100,6 +100,9 @@ http://localhost:3000/mcp
 The HTTP transport also serves an unauthenticated liveness probe at `GET /health`, which returns `{"status":"ok"}` and is suitable for load balancer
 or hosting platform health checks.
 
+An MCP session is closed after 30 minutes without requests, and when more than 20 sessions are open, the least recently used ones are closed first. A
+request with a closed session id gets `404`, after which the client starts a new session.
+
 For a client that launches remote MCP connections through a command, use `mcp-remote`:
 
 ```json
